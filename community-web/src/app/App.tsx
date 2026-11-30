@@ -10,6 +10,7 @@ import "./community-app.css";
 import { dateParts, monthKey, plainTextHtml, TZ } from "./utils";
 import { useCommunities, type Community } from "../features/communities/useCommunities";
 import { useRsvp } from "../features/rsvp/useRsvp";
+import { PWA_BUILD_ID, usePwaUpdate } from "../features/pwa/usePwaUpdate";
 import { AppHeader, AppNavigation, PageIntro, type AppView } from "../features/layout/AppLayout";
 import { AtlasGraphic } from "../features/layout/AtlasHero";
 import { derivedAccountToPersisted, persistedToDerived, loadAccountFromStorage, saveAccountToStorage, idbGetAccount, idbSetAccount } from "../features/account/accountStorage";
@@ -71,61 +72,6 @@ const TOOLS: Array<{ name: string; desc: string; url: string; emoji: string; log
 
 const emptyCounts = (): RsvpCounts => ({ going: 0, maybe: 0, not_going: 0 });
 const DEFAULT_API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? (import.meta.env.DEV ? "http://localhost:3021" : "https://api.dvadsatjeden.org");
-
-const resolveCommunityAppVersionCheckUrl = (): string => new URL("/assets/community-app.version.json", window.location.origin).href;
-
-/** Obídenie CDN/proxy cache pri kontrole deployu (časová pečiatka v query; podobne ako jednadvacet `?t=`). */
-const withVersionCheckCacheBust = (absoluteUrl: string): string => {
-  try {
-    const u = new URL(absoluteUrl);
-    u.searchParams.set("_cb", String(Date.now()));
-    return u.href;
-  } catch {
-    const sep = absoluteUrl.includes("?") ? "&" : "?";
-    return `${absoluteUrl}${sep}_cb=${Date.now()}`;
-  }
-};
-
-const LOCAL_SEMVER = String(__APP_VERSION__).trim();
-const MY_BUILD_ID = String(__APP_BUILD_ID__).trim();
-
-/** Standalone PWA registruje `/sw.js` (registerSW.js). Neukončujeme cudzie SW na tom istom origine. */
-const DVC_SW_SCRIPT_PATH_SUFFIX = "/sw.js";
-
-function dvcServiceWorkerScriptMatchesOurSw(scriptUrl: string | undefined): boolean {
-  if (!scriptUrl) return false;
-  try {
-    return new URL(scriptUrl).pathname.endsWith(DVC_SW_SCRIPT_PATH_SUFFIX);
-  } catch {
-    return false;
-  }
-}
-
-/** Workbox 7: `prefix-cacheId-suffix` so suffix = registration.scope (pozri sw bundle). */
-function dvcWorkboxManagedCacheNamesForScope(scope: string): string[] {
-  return [`workbox-precache-v2-${scope}`, `workbox-runtime-${scope}`];
-}
-
-async function dvcUnregisterOurStandaloneSwAndCaches(): Promise<void> {
-  if (!("serviceWorker" in navigator)) return;
-  const registration = await navigator.serviceWorker.getRegistration();
-  if (!registration) return;
-  if (
-    !dvcServiceWorkerScriptMatchesOurSw(
-      registration.installing?.scriptURL ??
-        registration.waiting?.scriptURL ??
-        registration.active?.scriptURL,
-    )
-  ) {
-    return;
-  }
-  const scope = registration.scope;
-  await registration.unregister();
-
-  if (!("caches" in window)) return;
-  const cacheNames = dvcWorkboxManagedCacheNamesForScope(scope);
-  await Promise.all(cacheNames.map((name) => caches.delete(name)));
-}
 
 const statusPillLabel = (status: RsvpStatus | undefined): string | null => {
   if (status === "going") return "IDEM";
@@ -232,8 +178,7 @@ const App = (): ReactElement => {
   const [seedBackupSavedChecked, setSeedBackupSavedChecked] = useState(false);
   const [seedCopied, setSeedCopied] = useState(false);
   const [accountResetNotice, setAccountResetNotice] = useState<string | null>(null);
-  const [newVersionAvailable, setNewVersionAvailable] = useState(false);
-  const [isReloading, setIsReloading] = useState(false);
+  const { newVersionAvailable, isReloading, reloadApp } = usePwaUpdate();
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
   const [nostrLogin, setNostrLogin] = useState(false);
   const [ideasFeature, setIdeasFeature] = useState(true);
@@ -254,33 +199,6 @@ const App = (): ReactElement => {
       window.clearTimeout(window.__DVC_BOOT_TIMER);
       window.__DVC_BOOT_TIMER = undefined;
     }
-  }, []);
-
-  const runServerVersionCheck = useCallback((): void => {
-    const versionUrl = resolveCommunityAppVersionCheckUrl();
-    if (!versionUrl) return;
-    if (MY_BUILD_ID === "dev") {
-      setNewVersionAvailable(false);
-      return;
-    }
-    const fetchUrl = withVersionCheckCacheBust(versionUrl);
-    void fetch(fetchUrl, { cache: "no-store", credentials: "omit" })
-      .then(async (r) => {
-        if (!r.ok) return;
-        const data = (await r.json()) as { version?: string; buildId?: string };
-        const remoteBuildId = typeof data.buildId === "string" ? data.buildId.trim() : "";
-        const remoteVer = typeof data.version === "string" ? data.version.trim() : "";
-        if (remoteBuildId && MY_BUILD_ID) {
-          setNewVersionAvailable(remoteBuildId !== MY_BUILD_ID);
-          return;
-        }
-        if (remoteVer && LOCAL_SEMVER) {
-          setNewVersionAvailable(remoteVer !== LOCAL_SEMVER);
-          return;
-        }
-        setNewVersionAvailable(false);
-      })
-      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -307,48 +225,6 @@ const App = (): ReactElement => {
       setAccount(acc);
     });
   }, []);
-
-  useEffect(() => {
-    if (!resolveCommunityAppVersionCheckUrl()) return;
-    runServerVersionCheck();
-    const intervalId = window.setInterval(runServerVersionCheck, 3 * 60 * 1000);
-    const onVis = (): void => {
-      if (document.visibilityState === "visible") runServerVersionCheck();
-    };
-    document.addEventListener("visibilitychange", onVis);
-    return () => {
-      window.clearInterval(intervalId);
-      document.removeEventListener("visibilitychange", onVis);
-    };
-  }, [runServerVersionCheck]);
-
-  useEffect(() => {
-    if (!("serviceWorker" in navigator)) return;
-
-    /** Nový SW / deploy — po `updatefound` znova skontrolujeme `community-app.version.json` zo siete. */
-    let debounced: ReturnType<typeof setTimeout> | undefined;
-    const scheduleVersionRecheck = (): void => {
-      window.clearTimeout(debounced);
-      debounced = window.setTimeout(() => runServerVersionCheck(), 750);
-    };
-
-    let unregisterUpdateFound: (() => void) | undefined;
-    void navigator.serviceWorker.getRegistration().then((reg) => {
-      if (!reg) return;
-      reg.addEventListener("updatefound", scheduleVersionRecheck);
-      unregisterUpdateFound = () => reg.removeEventListener("updatefound", scheduleVersionRecheck);
-    });
-
-    const swUpdatePollId = window.setInterval(() => {
-      void navigator.serviceWorker.getRegistration().then((reg) => void reg?.update());
-    }, 30 * 60 * 1000);
-
-    return () => {
-      window.clearTimeout(debounced);
-      unregisterUpdateFound?.();
-      window.clearInterval(swUpdatePollId);
-    };
-  }, [runServerVersionCheck]);
 
   useEffect(() => {
     const mount = document.getElementById("dvadsatjeden-community-app");
@@ -1201,7 +1077,7 @@ const App = (): ReactElement => {
               <p className="dvcMuted" style={{ marginBottom: "10px" }}>Aplikácia pre bitcoin komunitu na Slovensku a v Česku. Sleduj eventy, oznam účasť anonymne — bez registrácie, len 12 slov ako kľúč.</p>
               <p className="dvcMuted">
                 Verzia {__APP_VERSION__}
-                {MY_BUILD_ID !== "dev" ? ` (${MY_BUILD_ID})` : null} ·{" "}
+                {PWA_BUILD_ID !== "dev" ? ` (${PWA_BUILD_ID})` : null} ·{" "}
                 <a href="https://dvadsatjeden.org" target="_blank" rel="noreferrer">dvadsatjeden.org</a>
               </p>
             </div>
@@ -1564,23 +1440,7 @@ const App = (): ReactElement => {
               type="button"
               className="dvcUpdateBannerBtn"
               disabled={isReloading}
-              onClick={() => {
-                setIsReloading(true);
-                void (async () => {
-                  try {
-                    await dvcUnregisterOurStandaloneSwAndCaches();
-                  } catch {
-                    /* best-effort; aj tak navigácia */
-                  }
-                  try {
-                    const u = new URL(window.location.href);
-                    u.searchParams.set("dvc_sw", String(Date.now()));
-                    window.location.replace(u.href);
-                  } catch {
-                    window.location.replace(`${window.location.pathname}?dvc_sw=${Date.now()}${window.location.hash}`);
-                  }
-                })();
-              }}
+              onClick={() => { void reloadApp(); }}
             >
               {isReloading ? "Načítavam…" : "Načítať"}
             </button>
