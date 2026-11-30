@@ -27,17 +27,14 @@ add_action('rest_api_init', static function (): void {
                 if (!is_array($item) || !isset($item['name'], $item['url'], $item['lat'], $item['lng'])) {
                     return new WP_Error('invalid_community_source', 'Community map item is invalid.', ['status' => 502]);
                 }
-                $entry = [
+                // Match the original REST payload so existing API IDs stay stable.
+                $items[] = [
                     'name' => (string) $item['name'],
                     'url' => (string) $item['url'],
                     'lat' => (float) $item['lat'],
                     'lng' => (float) $item['lng'],
                     'marker_image' => (string) ($item['marker_image'] ?? ''),
                 ];
-                if (isset($item['id'])) {
-                    $entry['id'] = (string) $item['id'];
-                }
-                $items[] = $entry;
             }
             $response = rest_ensure_response(['items' => $items]);
             $response->header('Cache-Control', 'no-store');
